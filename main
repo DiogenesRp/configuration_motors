@@ -1,0 +1,397 @@
+from time import sleep
+import threading
+import queue 
+import RPi.GPIO as GPIO
+import time 
+import pigpio
+
+GPIO.setwarnings(False) 
+GPIO.setmode(GPIO.BCM)
+pi = pigpio.pi()
+if not pi.connected:
+    print("No se pudo conectar con pigpiod. Ejecuta 'sudo pigpiod' antes de correr el script.")
+    exit()
+
+izq_motor = 22
+der_motor = 27
+pwm_motor = 18
+
+GPIO.setup(izq_motor, GPIO.OUT)
+GPIO.setup(der_motor, GPIO.OUT)
+GPIO.setup(pwm_motor, GPIO.OUT)
+mot_pwm = GPIO.PWM(pwm_motor, 1000) #1000 de frecuencia
+mot_pwm.start(0)
+
+#Botones
+
+ENTER_PIN = 26
+UP_PIN = 25
+DOWN_PIN = 5
+GPIO.setmode(GPIO.BCM)
+
+GPIO.setup(ENTER_PIN, GPIO.IN, pull_up_down=GPIO.PUD_DOWN)
+GPIO.setup(UP_PIN, GPIO.IN, pull_up_down=GPIO.PUD_DOWN)
+GPIO.setup(DOWN_PIN, GPIO.IN, pull_up_down=GPIO.PUD_DOWN)
+
+#Servo
+
+SERVO_PIN = 13
+
+#Variables Globales
+
+si_ingreso_motor_dc = False
+variable_argumentos = queue.Queue()
+conteo_motor_dc = 0
+precionando_abajo = 0
+precionando_abajo_up = 0
+precionando_abajo_down = 0
+pulsos_encoder = 0
+PULSOS_POR_VUELTA = 20
+detener_giro = False
+
+# Botones
+abajo = 0
+arriba = 0
+enter = 0
+
+# Encoder
+
+encoder = 17
+GPIO.setup(encoder, GPIO.IN)
+
+
+menu = [
+    "[a.] Sentido de Giro DC",
+    "[b.] Cantidad de vueltas",
+    "[c.] PWM",
+    "[d.] Angulo ServoMotor"
+]
+selected = 0
+sentido_giro = ""
+vueltas = 0
+pwm_valor = 0
+angulo_servo = 0
+last_up = False
+last_down = False
+last_enter = False
+
+def debounce_pin(pin, timeout=0.05):
+    t0 = time.time()
+    while GPIO.input(pin) == GPIO.HIGH:
+        time.sleep(0.005)
+        t0 = time.time()
+    while time.time() - t0 < timeout:
+        if GPIO.input(pin) == GPIO.HIGH:
+            return False
+        time.sleep(0.005)
+    return True
+
+def check_button(pin, last_state):
+    current = GPIO.input(pin) == GPIO.HIGH
+    pressed = current and not last_state
+    return pressed, current
+
+def angulo_a_pulsewidth(angulo):
+    return int(500 + (angulo / 180.0) * (2500 - 500))
+
+def mover_servo_pigpio(angulo):
+    pulsewidth = angulo_a_pulsewidth(angulo)
+    pi.set_servo_pulsewidth(SERVO_PIN, pulsewidth)
+
+def detener_servo_pigpio():
+    pi.set_servo_pulsewidth(SERVO_PIN, 0)
+
+
+def girar_motor(sentido, pwm, tiempo=2):
+    if sentido == "Izquierda":
+        GPIO.output(izq_motor, GPIO.HIGH)
+        GPIO.output(der_motor, GPIO.LOW)
+    elif sentido == "Derecha":
+        GPIO.output(izq_motor, GPIO.LOW)
+        GPIO.output(der_motor, GPIO.HIGH)
+    else:
+        GPIO.output(izq_motor, GPIO.LOW)
+        GPIO.output(der_motor, GPIO.LOW)
+    mot_pwm.ChangeDutyCycle(pwm)
+    print(f"Motor encendido en {sentido} al {pwm}% PWM por {tiempo} segundos")
+    time.sleep(tiempo)
+    GPIO.output(izq_motor, GPIO.LOW)
+    GPIO.output(der_motor, GPIO.LOW)
+    mot_pwm.ChangeDutyCycle(0)
+
+def read_button_state(pin):
+    return GPIO.input(pin) == GPIO.HIGH
+
+def clear_screen():
+    print("\033[H\033[J", end="")  
+
+def wait_for_release(pin):
+    debounce_pin(pin, timeout=0.05)
+
+def wait_all_buttons_release():
+    while GPIO.input(ENTER_PIN) == GPIO.HIGH or GPIO.input(UP_PIN) == GPIO.HIGH or GPIO.input(DOWN_PIN) == GPIO.HIGH:
+        sleep(0.01)
+
+def angulo_a_duty(angulo):
+    return 3 + (angulo / 180.0) * (11 - 3)
+
+def mover_servo_suave(servo, angulo_inicial, angulo_final, pausa=0.02):
+    if angulo_inicial < angulo_final:
+        pasos = range(angulo_inicial, angulo_final + 1)
+    else:
+        pasos = range(angulo_inicial, angulo_final - 1, -1)
+    for angulo in pasos:
+        duty = angulo_a_duty(angulo)
+        servo.ChangeDutyCycle(duty)
+        sleep(pausa)
+
+def submenu_sentido():
+    opciones = ["Izquierda", "Derecha"]
+    sel = 0
+    last_sel = None
+    salir = False
+    while not salir:
+        if last_sel != sel:
+            clear_screen()
+            print("Selecciona sentido de giro DC:\n")
+            for i, op in enumerate(opciones):
+                prefix = ">> " if i == sel else "   "
+                print(f"{prefix}{op}")
+            last_sel = sel
+        if GPIO.input(UP_PIN) == GPIO.HIGH:
+            sel = (sel - 1) % len(opciones)
+            wait_for_release(UP_PIN)
+        elif GPIO.input(DOWN_PIN) == GPIO.HIGH:
+            sel = (sel + 1) % len(opciones)
+            wait_for_release(DOWN_PIN)
+        elif GPIO.input(ENTER_PIN) == GPIO.HIGH:
+            wait_for_release(ENTER_PIN)
+            wait_all_buttons_release()
+            return opciones[sel]
+        sleep(0.01)
+
+def submenu_vueltas():
+    sel = 20
+    last_sel = None
+    salir = False
+    while not salir:
+        if last_sel != sel:
+            clear_screen()
+            print("Selecciona cantidad de vueltas:\n")
+            print(f">> {sel}")
+            last_sel = sel
+        if GPIO.input(UP_PIN) == GPIO.HIGH:
+            while GPIO.input(UP_PIN) == GPIO.HIGH:
+                if sel < 100:
+                    sel += 1
+                    clear_screen()
+                    print("Selecciona cantidad de vueltas:\n")
+                    print(f">> {sel}")
+                sleep(0.08)
+            last_sel = sel
+        elif GPIO.input(DOWN_PIN) == GPIO.HIGH:
+            while GPIO.input(DOWN_PIN) == GPIO.HIGH:
+                if sel > 20:
+                    sel -= 1
+                    clear_screen()
+                    print("Selecciona cantidad de vueltas:\n")
+                    print(f">> {sel}")
+                sleep(0.08)
+            last_sel = sel
+        elif GPIO.input(ENTER_PIN) == GPIO.HIGH:
+            wait_for_release(ENTER_PIN)
+            wait_all_buttons_release()
+            return sel
+        sleep(0.01)
+
+def submenu_pwm():
+    wait_all_buttons_release()
+    sel = 11
+    last_sel = None
+    salir = False
+    while not salir:
+        if last_sel != sel:
+            clear_screen()
+            print("Selecciona valor PWM 11-100%:\n")
+            print(f">> {sel}%")
+            last_sel = sel
+        if GPIO.input(UP_PIN) == GPIO.HIGH:
+            while GPIO.input(UP_PIN) == GPIO.HIGH:
+                if sel < 100:
+                    sel += 1
+                    clear_screen()
+                    print("Selecciona valor PWM 11-100%:\n")
+                    print(f">> {sel}%")
+                sleep(0.08)
+            last_sel = sel
+        elif GPIO.input(DOWN_PIN) == GPIO.HIGH:
+            while GPIO.input(DOWN_PIN) == GPIO.HIGH:
+                if sel > 11:
+                    sel -= 1
+                    clear_screen()
+                    print("Selecciona valor PWM 11-100%:\n")
+                    print(f">> {sel}%")
+                sleep(0.08)
+            last_sel = sel
+        elif GPIO.input(ENTER_PIN) == GPIO.HIGH:
+            wait_for_release(ENTER_PIN)
+            wait_all_buttons_release()
+            return sel
+        sleep(0.01)
+
+def submenu_angulo_servo():
+    global angulo_servo
+    sel = angulo_servo
+    last_sel = None
+    inc_delay = 0.08
+    salir = False
+    while not salir:
+        if last_sel != sel:
+            mover_servo_pigpio(sel)
+            clear_screen()
+            print("Selecciona ángulo Servo (0-180°):\n")
+            print(f">> {sel}°")
+            last_sel = sel
+        if GPIO.input(UP_PIN) == GPIO.HIGH:
+            while GPIO.input(UP_PIN) == GPIO.HIGH:
+                if sel < 180:
+                    sel = min(sel + 5, 180)
+                    mover_servo_pigpio(sel)
+                    clear_screen()
+                    print("Selecciona ángulo Servo (0-180°):\n")
+                    print(f">> {sel}°")
+                sleep(inc_delay)
+            last_sel = sel
+        elif GPIO.input(DOWN_PIN) == GPIO.HIGH:
+            while GPIO.input(DOWN_PIN) == GPIO.HIGH:
+                if sel > 0:
+                    sel = max(sel - 5, 0)
+                    mover_servo_pigpio(sel)
+                    clear_screen()
+                    print("Selecciona ángulo Servo (0-180°):\n")
+                    print(f">> {sel}°")
+                sleep(inc_delay)
+            last_sel = sel
+        elif GPIO.input(ENTER_PIN) == GPIO.HIGH:
+            angulo_servo = sel
+            mover_servo_pigpio(angulo_servo)
+            wait_for_release(ENTER_PIN)
+            wait_all_buttons_release()
+            salir = True
+        sleep(0.01)
+    # Detén el PWM del servo al salir del menú
+    detener_servo_pigpio()
+
+def girar_motor_vueltas(sentido, pwm, vueltas):
+    global detener_giro
+    PULSOS_POR_VUELTA = 20
+    PIN_ENCODER = encoder
+    conteo = 0
+    last = GPIO.input(PIN_ENCODER)
+    total_pulsos = vueltas * PULSOS_POR_VUELTA
+
+    # Pico de arranque
+    PWM_PICO = max(pwm, 70)
+    TIEMPO_PICO = 0.15  # <-- Ahora solo 150 ms
+
+    if sentido == "Izquierda":
+        GPIO.output(izq_motor, GPIO.HIGH)
+        GPIO.output(der_motor, GPIO.LOW)
+    elif sentido == "Derecha":
+        GPIO.output(izq_motor, GPIO.LOW)
+        GPIO.output(der_motor, GPIO.HIGH)
+
+    mot_pwm.ChangeDutyCycle(PWM_PICO)
+    time.sleep(TIEMPO_PICO)
+    mot_pwm.ChangeDutyCycle(pwm)
+
+    print(f"Contando {total_pulsos} pulsos para {vueltas} vueltas. Pulsa ENTER para detener.")
+    try:
+        while conteo < total_pulsos and not detener_giro:
+            now = GPIO.input(PIN_ENCODER)
+            if last == 1 and now == 0:
+                conteo += 1
+                vueltas_actual = conteo / PULSOS_POR_VUELTA
+                print(f"Vueltas: {vueltas_actual:.2f}/{vueltas} Pulsos: {conteo}/{total_pulsos}", end="\r")
+            last = now
+            time.sleep(0.001)
+    finally:
+        GPIO.output(izq_motor, GPIO.LOW)
+        GPIO.output(der_motor, GPIO.LOW)
+        mot_pwm.ChangeDutyCycle(0)
+
+def motor_dc_menu():
+    global detener_giro
+    detener_giro = False  
+    clear_screen()
+    print("Configuración Motor DC\n")
+    sleep(1)
+    wait_all_buttons_release()
+    sentido = submenu_sentido()
+    vueltas = submenu_vueltas()
+    pwm = submenu_pwm()
+    clear_screen()
+    print(f"Motor DC listo:\nSentido: {sentido}\nVueltas: {vueltas}\nVelocidad PWM: {pwm}%")
+    sleep(2)
+    giro_thread = threading.Thread(target=girar_motor_vueltas, args=(sentido, pwm, vueltas))
+    giro_thread.start()
+    last_button_state = False
+    while giro_thread.is_alive():
+        if GPIO.input(ENTER_PIN) == GPIO.HIGH and not last_button_state:
+            detener_giro = True
+            print("Deteniendo motor...")
+        last_button_state = GPIO.input(ENTER_PIN) == GPIO.HIGH
+        sleep(0.05)
+    giro_thread.join()
+    sleep(2)
+    wait_all_buttons_release()
+
+def servo_menu():
+    clear_screen()
+    print("Configuración Servo Motor\n")
+    sleep(1)
+    submenu_angulo_servo()
+    clear_screen()
+    print(f"Ángulo Servo seleccionado: {angulo_servo}°")
+    sleep(2)
+
+main_menu = [
+    "Motor DC",
+    "Servo Motor"
+]
+selected = 0
+
+def print_main_menu(selected):
+    clear_screen()
+    print("Menú principal\n")
+    for i, option in enumerate(main_menu):
+        prefix = ">> " if i == selected else "   "
+        print(f"{prefix}{option}")
+
+try:
+    print_main_menu(selected)
+    while True:
+        changed = False
+        if GPIO.input(UP_PIN) == GPIO.HIGH:
+            selected = (selected - 1) % len(main_menu)
+            wait_for_release(UP_PIN)
+            changed = True
+        elif GPIO.input(DOWN_PIN) == GPIO.HIGH:
+            selected = (selected + 1) % len(main_menu)
+            wait_for_release(DOWN_PIN)
+            changed = True
+        elif GPIO.input(ENTER_PIN) == GPIO.HIGH:
+            wait_for_release(ENTER_PIN)
+            wait_all_buttons_release()
+            if selected == 0:
+                motor_dc_menu()
+            elif selected == 1:
+                servo_menu()
+            sleep(1)
+            changed = True
+        if changed:
+            print_main_menu(selected)
+        sleep(0.01)
+finally:
+    pi.stop()
+    GPIO.cleanup()
